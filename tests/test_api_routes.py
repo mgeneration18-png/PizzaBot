@@ -1,4 +1,5 @@
 import hashlib
+import hashlib
 import hmac
 import json
 import sys
@@ -37,11 +38,36 @@ def signed_init_data(user=TEST_USER, auth_date=None):
 class ApiRouteTests(unittest.TestCase):
     def setUp(self):
         self.original_token = api.BOT_TOKEN
+        self.original_tenant_schema_ready = api.db.tenant_schema_ready
         api.BOT_TOKEN = TEST_BOT_TOKEN
         self.idempotency_key = uuid.uuid4().hex
-        api._checkout_attempts.clear()
+        self.idempotency_store = {}
+        api.db.tenant_schema_ready = True
         self.client = TestClient(api.app)
+        async def reserve(tenant_id, telegram_user_id, key, request_hash, ttl_seconds):
+            cache_key = (tenant_id, telegram_user_id, key)
+            if cache_key in self.idempotency_store:
+                return False, self.idempotency_store[cache_key].copy()
+            self.idempotency_store[cache_key] = {
+                "request_hash": request_hash,
+                "response_json": '{"state":"processing"}',
+            }
+            return True, self.idempotency_store[cache_key].copy()
+
+        async def complete(tenant_id, telegram_user_id, key, response):
+            self.idempotency_store[(tenant_id, telegram_user_id, key)]["response_json"] = json.dumps(response)
+
+        async def release(tenant_id, telegram_user_id, key):
+            self.idempotency_store.pop((tenant_id, telegram_user_id, key), None)
+
+        async def count_recent(tenant_id, telegram_user_id, window_seconds):
+            return len(self.idempotency_store)
+
         self.patches = [
+            patch.object(api, "reserve_api_idempotency", new=AsyncMock(side_effect=reserve)),
+            patch.object(api, "complete_api_idempotency", new=AsyncMock(side_effect=complete)),
+            patch.object(api, "release_api_idempotency", new=AsyncMock(side_effect=release)),
+            patch.object(api, "count_recent_api_checkouts", new=AsyncMock(side_effect=count_recent)),
             patch.object(api, "get_catalog_items", new=AsyncMock(return_value=[])),
             patch.object(api, "get_admin_catalog", new=AsyncMock(return_value=[])),
             patch.object(api, "create_catalog_item", new=AsyncMock(return_value=77)),
@@ -55,6 +81,10 @@ class ApiRouteTests(unittest.TestCase):
         ]
         self.mocks = [item.start() for item in self.patches]
         (
+            self.reserve_idempotency,
+            self.complete_idempotency,
+            self.release_idempotency,
+            self.count_recent_checkouts,
             self.get_catalog_items,
             self.get_admin_catalog,
             self.create_catalog_item,
@@ -71,6 +101,7 @@ class ApiRouteTests(unittest.TestCase):
         for item in reversed(self.patches):
             item.stop()
         api.BOT_TOKEN = self.original_token
+        api.db.tenant_schema_ready = self.original_tenant_schema_ready
         self.client.close()
 
     def headers(self, init_data=None):

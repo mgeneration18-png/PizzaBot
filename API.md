@@ -1,28 +1,51 @@
-# PizzaBot API (development stage)
+# PizzaBot API and deployment
 
-The HTTP API is a separate development process. It does not change the bot's polling flow or database schema. Install dependencies in the project virtual environment, start the bot once so its tables and initial menu exist, then run:
+## Components
+
+- Mini App: static site in `miniapp/`.
+- HTTP API and Telegram webhook: FastAPI ASGI app, local entrypoint `api_main.py`, Vercel entrypoint `api/index.py`.
+- Telegram bot: same Aiogram dispatcher. Local development uses long polling via `main.py`; production can use the HTTPS webhook endpoint `/telegram/webhook`.
+- Database: Neon PostgreSQL via `DATABASE_URL`.
+
+## Local development
+
+Install requirements, configure `.env`, then run the bot and API separately:
 
 ```powershell
-python api_main.py
+.\.venv\Scripts\python.exe main.py
+.\.venv\Scripts\python.exe api_main.py
 ```
 
-The API binds to `127.0.0.1:8000` for local development. Do not expose it publicly without production HTTPS, rate limiting, deployment configuration, and security review.
+The API binds to `127.0.0.1:8000`. `GET /healthz` checks database connectivity and tenant schema readiness.
 
-Cross-origin requests are accepted only from the HTTPS origin parsed from `MINI_APP_URL`. Keep this setting restricted to the deployed Mini App origin; local development may use a same-origin proxy. Tenant-aware requests send `X-Tenant-Slug`; the slug selects a bot binding, and protected requests are verified with that tenant bot's token. A slug is a selector, not proof of identity. Do not send bot tokens to the Mini App.
+## Vercel API deployment
 
-The Mini App accepts `?tenant=<slug>` and sends the corresponding `X-Tenant-Slug` header. In a migrated database, each active tenant must have a bot binding whose `token_secret_ref` points to an environment variable, for example `env:PIZZABOT_BOT_TOKEN_CAFE_A`; raw tokens must never be stored in the database. The current test tenant uses `env:BOT_TOKEN`. Until bot runtime/webhook onboarding is complete, this mapping only routes API requests; it does not start a second Telegram polling worker.
+Deploy the repository root as a Python project. `vercel.json` routes `/api/*`, `/admin/*`, `/healthz`, and `/telegram/webhook` to the FastAPI function. Static/admin assets are included in the function bundle.
 
-## Endpoints
+Set these encrypted Vercel Production environment variables:
 
-- `GET /api/v1/menu` — public active catalog from the database.
-- `GET /api/v1/media/{filename}` — serve an image only from the project pizza asset directory.
-- `POST /api/v1/orders` — create an order. Requires `Authorization: tma <raw Telegram.WebApp.initData>` and a unique `Idempotency-Key` header (keep the same key when retrying the same checkout request).
-- `GET /api/v1/orders/{order_id}` — read only the authenticated user's own order; same authorization header.
+- `BOT_TOKEN`
+- `ADMIN_ID`
+- `DATABASE_URL`
+- `MINI_APP_URL`
+- `TELEGRAM_WEBHOOK_SECRET`
 
-Order creation accepts product ids and quantities, delivery type, `cash` or `card` as payment-on-receipt choice, optional contact phone, and delivery coordinates. The backend recalculates totals from current database prices. No endpoint initiates or confirms an online payment.
+Optional public configuration:
+- `ADMIN_APP_URL` if the admin UI is hosted on a separate HTTPS origin.
 
-The API currently limits each tenant/user pair to 10 new checkout attempts per minute and keeps idempotency results in process memory for 24 hours. These safeguards apply only within one development process; they do not survive restarts or coordinate multiple workers. Before production, replace them with a durable shared store or a transactional database migration and verify concurrent/restart behavior. Do not run this API with multiple workers in its current form.
+Never commit `.env`, bot tokens, database URLs, webhook secrets, or payment credentials.
 
-Telegram initData validation checks the Bot API HMAC, required signed user and `auth_date`, rejects duplicate fields and data older than one hour or more than 30 seconds in the future. The signed Telegram user id is the identity for database access; request-body identity fields are not accepted.
+After the API is deployed and `/healthz` is healthy, set `PIZZABOT_API_URL` in the local `.env` to the API HTTPS origin, then run:
 
-The current Mini App still uses the existing bot `sendData` flow. Switching it to these API endpoints is the next client integration step after API dependencies are installed and the API tests are run.
+```powershell
+.\.venv\Scripts\python.exe scripts\configure_webhook.py
+```
+
+This switches the primary Telegram bot from long polling to a signed Telegram webhook. Do not run `main.py` polling simultaneously with the webhook in production.
+
+## Important production gaps
+
+- Multi-bot onboarding and per-tenant polling/webhook provisioning are not implemented; the webhook serves the configured primary bot.
+- Checkout idempotency and the rolling 60-second attempt counter are stored in the PostgreSQL api_idempotency table, so retries are coordinated across serverless instances. The table must exist (tenant-foundation migration); the API fails closed with HTTP 503 if it is unavailable. A request left in processing after a process crash is deliberately not replayed automatically; reconcile the order before clearing that reservation. Rate-limit enforcement uses a durable count but can briefly overshoot under simultaneous requests.
+- Online Click payments require an approved merchant account and credentials. Cash/card-on-delivery are not online payment processing.
+- Configure backups, monitoring, and restore drills before accepting real customer orders.

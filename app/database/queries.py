@@ -471,3 +471,79 @@ async def update_catalog_item(item_id, changes):
             ).values(**changes)
         )
         return result.rowcount == 1
+
+
+# Durable API checkout replay protection. This table is created by the existing
+# tenant-foundation migration; these helpers never perform schema changes.
+async def reserve_api_idempotency(tenant_id, telegram_user_id, key, request_hash, ttl_seconds=86400):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from app.database.db import api_idempotency
+    values = {
+        "tenant_id": tenant_id,
+        "telegram_user_id": telegram_user_id,
+        "idempotency_key": key,
+        "request_hash": request_hash,
+        "response_json": '{"state":"processing"}',
+        "expires_at": datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=ttl_seconds),
+    }
+    if engine.dialect.name == "postgresql":
+        statement = pg_insert(api_idempotency).values(**values).on_conflict_do_nothing(
+            constraint="uq_api_idempotency_scope"
+        )
+    else:
+        statement = sqlite_insert(api_idempotency).values(**values).on_conflict_do_nothing(
+            index_elements=["tenant_id", "telegram_user_id", "idempotency_key"]
+        )
+    async with engine.begin() as connection:
+        from sqlalchemy import delete
+        await connection.execute(delete(api_idempotency).where(
+            api_idempotency.c.tenant_id == tenant_id,
+            api_idempotency.c.telegram_user_id == telegram_user_id,
+            api_idempotency.c.idempotency_key == key,
+            api_idempotency.c.expires_at <= datetime.now(timezone.utc).replace(tzinfo=None),
+        ))
+        inserted = await connection.execute(statement)
+        row = (await connection.execute(select(api_idempotency).where(
+            api_idempotency.c.tenant_id == tenant_id,
+            api_idempotency.c.telegram_user_id == telegram_user_id,
+            api_idempotency.c.idempotency_key == key,
+        ))).mappings().first()
+        return bool(inserted.rowcount), dict(row) if row else None
+
+
+async def complete_api_idempotency(tenant_id, telegram_user_id, key, response):
+    import json
+    from sqlalchemy import update
+    from app.database.db import api_idempotency
+    async with engine.begin() as connection:
+        await connection.execute(update(api_idempotency).where(
+            api_idempotency.c.tenant_id == tenant_id,
+            api_idempotency.c.telegram_user_id == telegram_user_id,
+            api_idempotency.c.idempotency_key == key,
+        ).values(response_json=json.dumps(response, separators=(",", ":"), ensure_ascii=False)))
+
+
+async def release_api_idempotency(tenant_id, telegram_user_id, key):
+    from sqlalchemy import delete
+    from app.database.db import api_idempotency
+    async with engine.begin() as connection:
+        await connection.execute(delete(api_idempotency).where(
+            api_idempotency.c.tenant_id == tenant_id,
+            api_idempotency.c.telegram_user_id == telegram_user_id,
+            api_idempotency.c.idempotency_key == key,
+        ))
+
+
+async def count_recent_api_checkouts(tenant_id, telegram_user_id, window_seconds=60):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import func, select
+    from app.database.db import api_idempotency
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=window_seconds)
+    async with engine.connect() as connection:
+        result = await connection.execute(select(func.count()).select_from(api_idempotency).where(
+            api_idempotency.c.tenant_id == tenant_id,
+            api_idempotency.c.telegram_user_id == telegram_user_id,
+            api_idempotency.c.created_at >= cutoff,
+        ))
+        return int(result.scalar_one())

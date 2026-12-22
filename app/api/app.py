@@ -1,22 +1,25 @@
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
-import asyncio
 import hashlib
 import json
 import logging
 import os
 import re
-import time
+import secrets
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
 from aiogram import Bot
+from aiogram.types import Update
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from sqlalchemy import text
+
+from main import build_dispatcher
 
 from app.api.auth import InitDataError, validate_init_data
 from app.config import ADMIN_APP_URL, BOT_TOKEN, MINI_APP_URL
@@ -36,6 +39,10 @@ from app.database.queries import (
     get_tenant_bot_binding,
     get_tenant_manager_chat_id,
     save_order,
+    reserve_api_idempotency,
+    complete_api_idempotency,
+    release_api_idempotency,
+    count_recent_api_checkouts,
     set_tenant_order_status,
 )
 from app.database import db
@@ -90,6 +97,44 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="PizzaBot Mini App API", version="1.0", lifespan=lifespan)
+webhook_dispatcher = build_dispatcher()
+TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+
+
+@app.get("/healthz")
+async def healthz():
+    try:
+        async with db.engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+        return {"ok": True, "database": "connected", "tenant_schema_ready": bool(db.tenant_schema_ready)}
+    except Exception as error:
+        logging.exception("Health check failed")
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable") from error
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(
+    request: Request,
+    secret_token: str | None = Header(default=None, alias="X-Telegram-Bot-Api-Secret-Token"),
+):
+    if not TELEGRAM_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="Telegram webhook is not configured")
+    if not secret_token or not secrets.compare_digest(secret_token, TELEGRAM_WEBHOOK_SECRET):
+        raise HTTPException(status_code=403, detail="Invalid webhook secret")
+    try:
+        payload = await request.json()
+        update = Update.model_validate(payload)
+    except Exception as error:
+        raise HTTPException(status_code=400, detail="Invalid Telegram update") from error
+    bot = Bot(token=BOT_TOKEN)
+    try:
+        await webhook_dispatcher.feed_update(bot, update)
+    except Exception as error:
+        logging.exception("Telegram webhook update failed")
+        raise HTTPException(status_code=500, detail="Update processing failed") from error
+    finally:
+        await bot.session.close()
+    return {"ok": True}
 allowed_origins = []
 for configured_app_url in (MINI_APP_URL, ADMIN_APP_URL):
     configured_origin = urlsplit(configured_app_url)
@@ -107,27 +152,10 @@ ADMIN_APP_ROOT = Path(__file__).resolve().parents[2] / "adminapp"
 app.mount("/admin/assets", StaticFiles(directory=ADMIN_APP_ROOT / "assets"), name="admin-assets")
 PIZZA_PHOTO_ROOT = Path(__file__).resolve().parents[2] / "app" / "assets" / "pizzas"
 
-# Development-only replay protection. Replace with a shared durable store before
-# running multiple workers or exposing the API to production traffic.
+# Durable checkout protection is stored in PostgreSQL api_idempotency.
 _IDEMPOTENCY_TTL_SECONDS = 86_400
 _CHECKOUT_RATE_WINDOW_SECONDS = 60
 _CHECKOUT_RATE_LIMIT = 10
-_idempotency_locks: dict[tuple[int, int, str], asyncio.Lock] = {}
-_idempotency_results: dict[tuple[int, int, str], tuple[float, str, dict]] = {}
-_checkout_attempts: dict[tuple[int, int], list[float]] = {}
-
-
-def _enforce_checkout_rate_limit(tenant_id: int, user_id: int) -> None:
-    now = time.monotonic()
-    recent = [
-        timestamp
-        for timestamp in _checkout_attempts.get((tenant_id, user_id), [])
-        if now - timestamp < _CHECKOUT_RATE_WINDOW_SECONDS
-    ]
-    if len(recent) >= _CHECKOUT_RATE_LIMIT:
-        raise HTTPException(status_code=429, detail="Too many checkout attempts; try again shortly")
-    recent.append(now)
-    _checkout_attempts[(tenant_id, user_id)] = recent
 
 
 @app.middleware("http")
@@ -348,36 +376,50 @@ async def create_order(
     if not re.fullmatch(r"[A-Za-z0-9._:-]{16,128}", idempotency_key):
         raise HTTPException(status_code=400, detail="Invalid Idempotency-Key")
 
+    if not db.tenant_schema_ready:
+        raise HTTPException(status_code=503, detail="Durable checkout protection is unavailable")
+
     user_id = auth["user"]["id"]
     tenant_id = int(auth.get("_tenant_id", 1))
-    cache_key = (tenant_id, user_id, idempotency_key)
     payload_json = json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     fingerprint = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
-    lock = _idempotency_locks.setdefault(cache_key, asyncio.Lock())
 
-    async with lock:
-        now = time.monotonic()
-        for old_key, (expires_at, _, _) in list(_idempotency_results.items()):
-            if expires_at <= now:
-                _idempotency_results.pop(old_key, None)
-                old_lock = _idempotency_locks.get(old_key)
-                if old_lock is not None and not old_lock.locked():
-                    _idempotency_locks.pop(old_key, None)
+    inserted, stored = await reserve_api_idempotency(
+        tenant_id, user_id, idempotency_key, fingerprint, _IDEMPOTENCY_TTL_SECONDS
+    )
+    if not inserted:
+        if stored is None:
+            raise HTTPException(status_code=503, detail="Could not verify checkout request")
+        if stored["request_hash"] != fingerprint:
+            raise HTTPException(status_code=409, detail="Idempotency-Key was already used for a different request")
+        try:
+            cached = json.loads(stored["response_json"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=503, detail="Stored checkout result is invalid")
+        if cached.get("state") == "processing":
+            raise HTTPException(status_code=409, detail="This checkout request is already processing")
+        if cached.get("state") == "rate_limited":
+            raise HTTPException(status_code=429, detail="Too many checkout attempts; try again shortly")
+        return cached
 
-        cached = _idempotency_results.get(cache_key)
-        if cached:
-            if cached[1] != fingerprint:
-                raise HTTPException(status_code=409, detail="Idempotency-Key was already used for a different request")
-            return cached[2]
-
-        _enforce_checkout_rate_limit(tenant_id, user_id)
-        result = await _create_order(payload, auth)
-        _idempotency_results[cache_key] = (
-            time.monotonic() + _IDEMPOTENCY_TTL_SECONDS,
-            fingerprint,
-            result,
+    attempts = await count_recent_api_checkouts(tenant_id, user_id, _CHECKOUT_RATE_WINDOW_SECONDS)
+    if attempts > _CHECKOUT_RATE_LIMIT:
+        await complete_api_idempotency(
+            tenant_id, user_id, idempotency_key, {"state": "rate_limited"}
         )
-        return result
+        raise HTTPException(status_code=429, detail="Too many checkout attempts; try again shortly")
+
+    try:
+        result = await _create_order(payload, auth)
+    except HTTPException:
+        await release_api_idempotency(tenant_id, user_id, idempotency_key)
+        raise
+    except Exception:
+        logging.exception("Checkout failed with an uncertain commit state")
+        raise HTTPException(status_code=503, detail="Checkout result is being reconciled; retry with the same key")
+
+    await complete_api_idempotency(tenant_id, user_id, idempotency_key, result)
+    return result
 
 
 async def _create_order(payload: CheckoutRequest, auth: dict):

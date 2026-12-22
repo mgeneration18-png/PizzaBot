@@ -15,9 +15,20 @@ from app.handlers.manager import router as manager_router
 from app.handlers.admin_panel import router as admin_router
 
 
-async def main():
-    """Запускает PizzaBot и подключает все обработчики."""
-    bot = Bot(token=BOT_TOKEN)
+def build_dispatcher() -> Dispatcher:
+    """Build the shared dispatcher for polling and webhook deployments."""
+    dp = Dispatcher()
+    dp.include_router(admin_router)
+    dp.include_router(start_router)
+    dp.include_router(menu_router)
+    dp.include_router(cart_router)
+    dp.include_router(orders_router)
+    dp.include_router(contacts_router)
+    dp.include_router(manager_router)
+    return dp
+
+
+async def configure_bot_commands(bot: Bot) -> None:
     public_commands = [
         BotCommand(command="start", description="Открыть PizzaBot / Ilovani ochish"),
     ]
@@ -27,21 +38,20 @@ async def main():
             public_commands + [BotCommand(command="admin", description="Открыть админ-панель")],
             scope=BotCommandScopeChat(chat_id=ADMIN_ID),
         )
-    dp = Dispatcher()
 
-    dp.include_router(admin_router)
-    dp.include_router(start_router)
-    dp.include_router(menu_router)
-    dp.include_router(cart_router)
-    dp.include_router(orders_router)
-    dp.include_router(contacts_router)
-    dp.include_router(manager_router)
 
+async def main():
+    """Run the long-polling bot for local development."""
+    bot = Bot(token=BOT_TOKEN)
+    dp = build_dispatcher()
+    await configure_bot_commands(bot)
     await create_tables()
     await add_initial_menu()
-
     print("PizzaBot запущен!")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":

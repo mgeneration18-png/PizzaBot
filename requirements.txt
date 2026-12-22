@@ -5,5 +5,5 @@ asyncpg
 python-dotenv
 fastapi
 uvicorn[standard]
-httpx2
 alembic
+httpx2
